@@ -424,6 +424,33 @@ do
     check(#fake_requests == 2, "T15 resumes polling after a sleep delta")
 end
 
+-- T16: sandbox without error()/pcall/xpcall — fail fast, never hang -----------
+do
+    local rp0, xp0, e0 = pcall, xpcall, error
+    pcall, xpcall, error = nil, nil, nil
+    local cb = load_bridge()
+    cb.onTick(1)  -- poll #1
+    -- command with a missing required arg: die() must raise (propagating out
+    -- of httpReply) instead of hanging or corrupting state
+    local ok = rp0(function()
+        cb.httpReply(8765, "/poll",
+            '{"cmds":[{"id":1,"fn":"spawn_vehicle","args":{}}]}')
+    end)
+    check(not ok, "T16 missing-arg command raises instead of hanging")
+    -- the poll loop survives the handler error
+    cb.onTick(11)
+    check(#fake_requests == 2, "T16 poll loop survives a handler error")
+    -- a valid command still round-trips
+    rp0(function()
+        cb.httpReply(8765, "/poll", '{"cmds":[{"id":2,"fn":"ping","args":{}}]}')
+    end)
+    cb.onTick(21)
+    local r = query_params(fake_requests[3].url).r
+    check(r:find('"pong":true', 1, true) ~= nil,
+          "T16 valid command round-trips without error()/pcall")
+    pcall, xpcall, error = rp0, xp0, e0
+end
+
 -- ---------------------------------------------------------------- summary
 print(string.format("\n%d passed, %d failed", passed, failed))
 os.exit(failed > 0 and 1 or 0)

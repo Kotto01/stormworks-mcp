@@ -47,6 +47,28 @@ local function safe(f, ...)
     return true, f(...)
 end
 
+-- The addon sandbox has no error() either (probe-verified). die(msg) raises
+-- when error() exists; otherwise it forces a VM-level error (concatenating
+-- nil) so the call aborts instead of continuing in a corrupt state.
+local _error = error
+local function die(msg)
+    if _error then
+        _error(msg, 0)
+        return
+    end
+    if debug and debug.log then debug.log("sw_bridge die: " .. tostring(msg)) end
+    local t = {}
+    return t[1] .. t[2]  -- nil .. nil -> VM raises, aborting the call
+end
+
+-- string.char is not guaranteed in the addon sandbox either; string.format
+-- is probe-confirmed, and "%c" produces a character via the C implementation
+-- without needing the string.char global.
+local function chr1(n)
+    if string.char then return string.char(n) end
+    return string.format("%c", n)
+end
+
 -- Set false once you trust the environment (dev aid: announces which
 -- standard-library functions the addon sandbox is missing).
 local PROBE_STDLIB = true
@@ -84,6 +106,10 @@ local function probe_stdlib()
     add("math.floor", math and math.floor)
     add("math.huge", math and math.huge)
     add("os.time", os and os.time)
+    add("string.char", string and string.char)
+    add("string.rep", string and string.rep)
+    add("string.len", string and string.len)
+    add("load", load)
     if #missing > 0 then
         safe(server.announce, "SW-MCP",
              "stdlib probe, missing: " .. table.concat(missing, ", "))
@@ -183,7 +209,7 @@ local function parse_string(s, i)
     i = i + 1
     while true do
         local c = s:sub(i, i)
-        if c == "" then error("unterminated string", 0) end
+        if c == "" then die("unterminated string", 0) end
         if c == '"' then
             return table.concat(out), i + 1
         elseif c == "\\" then
@@ -201,20 +227,20 @@ local function parse_string(s, i)
                 local hex = s:sub(i, i + 3)
                 i = i + 4
                 local cp = tonumber(hex, 16)
-                if cp == nil then error("bad \\u escape", 0) end
+                if cp == nil then die("bad \\u escape", 0) end
                 -- encode code point as UTF-8
                 if cp < 128 then
-                    out[#out + 1] = string.char(cp)
+                    out[#out + 1] = chr1(cp)
                 elseif cp < 2048 then
-                    out[#out + 1] = string.char(192 + math.floor(cp / 64), 128 + cp % 64)
+                    out[#out + 1] = chr1(192 + math.floor(cp / 64))
+                        .. chr1(128 + cp % 64)
                 else
-                    out[#out + 1] = string.char(
-                        224 + math.floor(cp / 4096),
-                        128 + math.floor(cp / 64) % 64,
-                        128 + cp % 64)
+                    out[#out + 1] = chr1(224 + math.floor(cp / 4096))
+                        .. chr1(128 + math.floor(cp / 64) % 64)
+                        .. chr1(128 + cp % 64)
                 end
             else
-                error("bad escape: \\" .. e, 0)
+                die("bad escape: \\" .. e, 0)
             end
         else
             out[#out + 1] = c
@@ -234,14 +260,14 @@ local function parse_number(s, i)
         end
     end
     local num = tonumber(s:sub(i, j - 1))
-    if num == nil then error("bad number at " .. i, 0) end
+    if num == nil then die("bad number at " .. i, 0) end
     return num, j
 end
 
 local function parse_value(s, i)
     i = skip_ws(s, i)
     local c = s:sub(i, i)
-    if c == "" then error("unexpected end of JSON", 0) end
+    if c == "" then die("unexpected end of JSON", 0) end
     if c == '"' then
         return parse_string(s, i)
     elseif c == "{" then
@@ -253,7 +279,7 @@ local function parse_value(s, i)
             local key
             key, i = parse_string(s, i)
             i = skip_ws(s, i)
-            if s:sub(i, i) ~= ":" then error("expected ':'", 0) end
+            if s:sub(i, i) ~= ":" then die("expected ':'", 0) end
             i = skip_ws(s, i + 1)
             local val
             val, i = parse_value(s, i)
@@ -262,7 +288,7 @@ local function parse_value(s, i)
             local d = s:sub(i, i)
             if d == "," then i = i + 1
             elseif d == "}" then return obj, i + 1
-            else error("expected ',' or '}'", 0) end
+            else die("expected ',' or '}'", 0) end
         end
     elseif c == "[" then
         local arr = {}
@@ -276,7 +302,7 @@ local function parse_value(s, i)
             local d = s:sub(i, i)
             if d == "," then i = i + 1
             elseif d == "]" then return arr, i + 1
-            else error("expected ',' or ']'", 0) end
+            else die("expected ',' or ']'", 0) end
         end
     elseif s:sub(i, i + 3) == "true" then
         return true, i + 4
@@ -287,13 +313,13 @@ local function parse_value(s, i)
     elseif c == "-" or (c >= "0" and c <= "9") then
         return parse_number(s, i)
     end
-    error("unexpected char '" .. c .. "' at " .. i, 0)
+    die("unexpected char '" .. c .. "' at " .. i, 0)
 end
 
 function json.decode(s)
     local v, i = parse_value(s, 1)
     i = skip_ws(s, i)
-    if i <= #s then error("trailing data at " .. i, 0) end
+    if i <= #s then die("trailing data at " .. i, 0) end
     return v
 end
 
@@ -381,7 +407,7 @@ end
 
 local function need(args, k)
     local v = args[k]
-    if v == nil then error("missing required argument: " .. k, 0) end
+    if v == nil then die("missing required argument: " .. k, 0) end
     return v
 end
 
@@ -399,9 +425,9 @@ local function resolve_vehicle(args)
     if vname ~= nil then
         local id = name_lookup(vname)
         if id ~= nil then return id end
-        error("no vehicle found with name: " .. tostring(vname), 0)
+        die("no vehicle found with name: " .. tostring(vname), 0)
     end
-    error("provide either vehicle_id or name", 0)
+    die("provide either vehicle_id or name", 0)
 end
 
 local function ensure_notes()
@@ -485,7 +511,7 @@ handler("spawn_vehicle", function(args)
     local save_name = need(args, "save_name")
     local m = make_matrix(need(args, "x"), args.y, need(args, "z"), args.yaw, args.rot)
     local ok, vid, succ, ids, gid = safe(server.spawnVehicle, m, save_name)
-    if not ok then error("spawnVehicle failed: " .. tostring(vid), 0) end
+    if not ok then die("spawnVehicle failed: " .. tostring(vid), 0) end
     return { vehicle_id = vid, is_success = succ, group_id = gid }
 end)
 
@@ -493,11 +519,11 @@ handler("spawn_addon_vehicle", function(args)
     local addon_name = need(args, "addon_name")
     local ok_idx, idx = safe(server.getAddonIndex, addon_name)
     if not ok_idx or idx == nil then
-        error("addon not found: " .. tostring(addon_name), 0)
+        die("addon not found: " .. tostring(addon_name), 0)
     end
     local m = make_matrix(need(args, "x"), args.y, need(args, "z"), args.yaw, args.rot)
     local ok, vid, succ, ids, gid = safe(server.spawnAddonVehicle, m, idx, need(args, "component_id"))
-    if not ok then error("spawnAddonVehicle failed: " .. tostring(vid), 0) end
+    if not ok then die("spawnAddonVehicle failed: " .. tostring(vid), 0) end
     return { vehicle_id = vid, is_success = succ, group_id = gid }
 end)
 
@@ -505,7 +531,7 @@ handler("spawn_addon_location", function(args)
     local addon_name = need(args, "addon_name")
     local ok_idx, idx = safe(server.getAddonIndex, addon_name)
     if not ok_idx or idx == nil then
-        error("addon not found: " .. tostring(addon_name), 0)
+        die("addon not found: " .. tostring(addon_name), 0)
     end
     local m = make_matrix(args.x, args.y, args.z, args.yaw, args.rot)
     local pok, a, b
@@ -519,7 +545,7 @@ handler("spawn_addon_location", function(args)
     else
         pok, a, b = safe(server.spawnNamedAddonLocation, addon_name, m)
     end
-    if not pok then error(tostring(a), 0) end
+    if not pok then die(tostring(a), 0) end
     return { ok = true }
 end)
 
@@ -544,7 +570,7 @@ handler("despawn_vehicle", function(args)
     local vid = resolve_vehicle(args)
     local instant = args.instant and true or false
     local ok, succ = safe(server.despawnVehicle, vid, instant)
-    if not ok then error(tostring(succ), 0) end
+    if not ok then die(tostring(succ), 0) end
     return { vehicle_id = vid, is_success = succ }
 end)
 
@@ -569,11 +595,11 @@ handler("set_vehicle_pos", function(args)
     local m = make_matrix(need(args, "x"), args.y, need(args, "z"), args.yaw, args.rot)
     if args.safe then
         local ok, succ, res = safe(server.setVehiclePosSafe, vid, m)
-        if not ok then error(tostring(succ), 0) end
+        if not ok then die(tostring(succ), 0) end
         return { vehicle_id = vid, is_success = succ, result_pos = pos_of(res) }
     end
     local ok, err = safe(server.setVehiclePos, vid, m)
-    if not ok then error(tostring(err), 0) end
+    if not ok then die(tostring(err), 0) end
     return { vehicle_id = vid }
 end)
 
@@ -581,7 +607,7 @@ handler("press_button", function(args)
     local vid = resolve_vehicle(args)
     local name = need(args, "button_name")
     local ok, succ = safe(server.pressVehicleButton, vid, name)
-    if not ok then error(tostring(succ), 0) end
+    if not ok then die(tostring(succ), 0) end
     return { is_success = succ }
 end)
 
@@ -594,7 +620,7 @@ handler("set_seat", function(args)
         b[1] and true or false, b[2] and true or false, b[3] and true or false,
         b[4] and true or false, b[5] and true or false, b[6] and true or false,
         args.trigger and true or false)
-    if not ok then error(tostring(err), 0) end
+    if not ok then die(tostring(err), 0) end
     return { vehicle_id = vid, seat = seat }
 end)
 
@@ -604,9 +630,9 @@ handler("fill", function(args)
         vid = args.vehicle_id
     elseif args.vehicle_name ~= nil then
         vid = name_lookup(args.vehicle_name)
-        if vid == nil then error("no vehicle found with name: " .. tostring(args.vehicle_name), 0) end
+        if vid == nil then die("no vehicle found with name: " .. tostring(args.vehicle_name), 0) end
     else
-        error("provide vehicle_id or vehicle_name", 0)
+        die("provide vehicle_id or vehicle_name", 0)
     end
     local kind = need(args, "kind")
     local name = need(args, "name")
@@ -621,9 +647,9 @@ handler("fill", function(args)
     elseif kind == "hopper" then
         ok, succ = safe(server.setVehicleHopper, vid, name, amount, args.resource_type or 0)
     else
-        error("unknown fill kind (tank|battery|weapon|hopper): " .. tostring(kind), 0)
+        die("unknown fill kind (tank|battery|weapon|hopper): " .. tostring(kind), 0)
     end
-    if not ok then error(tostring(succ), 0) end
+    if not ok then die(tostring(succ), 0) end
     return { is_success = succ }
 end)
 
@@ -653,14 +679,14 @@ end)
 handler("despawn_object", function(args)
     local oid = need(args, "object_id")
     local ok, succ = safe(server.despawnObject, oid, args.instant and true or false)
-    if not ok then error(tostring(succ), 0) end
+    if not ok then die(tostring(succ), 0) end
     return { is_success = succ }
 end)
 
 handler("players", function(_)
     local out = {}
     local ok, players = safe(server.getPlayers)
-    if not ok then error(tostring(players), 0) end
+    if not ok then die(tostring(players), 0) end
     if type(players) ~= "table" then return out end
     for id, p in pairs(players) do
         local e = { id = id }
@@ -682,7 +708,7 @@ handler("teleport_player", function(args)
     local peer = need(args, "peer_id")
     local m = make_matrix(need(args, "x"), args.y, need(args, "z"), args.yaw, args.rot)
     local ok, err = safe(server.setPlayerPos, peer, m)
-    if not ok then error(tostring(err), 0) end
+    if not ok then die(tostring(err), 0) end
     return { peer_id = peer }
 end)
 
@@ -691,13 +717,13 @@ handler("announce", function(args)
     local name = args.name or "SW-MCP"
     local peer = args.peer_id
     local ok, err = safe(server.announce, name, tostring(msg), peer)
-    if not ok then error(tostring(err), 0) end
+    if not ok then die(tostring(err), 0) end
     return { ok = true }
 end)
 
 handler("chat", function(args)
     local ok, err = safe(server.command, tostring(need(args, "message")))
-    if not ok then error(tostring(err), 0) end
+    if not ok then die(tostring(err), 0) end
     return { ok = true }
 end)
 
@@ -705,7 +731,7 @@ handler("notify", function(args)
     local peer = need(args, "peer_id")
     local ok, err = safe(server.notify, peer, tostring(args.title or ""),
                           tostring(args.message or ""), args.type or 0)
-    if not ok then error(tostring(err), 0) end
+    if not ok then die(tostring(err), 0) end
     return { ok = true }
 end)
 
@@ -715,7 +741,7 @@ handler("map_marker", function(args)
     local action = args.action or "add"
     if action == "remove" then
         local ok, err = safe(server.removeMapObject, peer, ui)
-        if not ok then error(tostring(err), 0) end
+        if not ok then die(tostring(err), 0) end
         return { ok = true }
     end
     local ok, err = safe(server.addMapObject, peer, ui,
@@ -725,7 +751,7 @@ handler("map_marker", function(args)
         args.vehicle_id or 0, args.object_id or 0,
         args.label or "", args.radius or 0, args.hover_label or "",
         args.r or 255, args.g or 255, args.b or 0, args.a or 255)
-    if not ok then error(tostring(err), 0) end
+    if not ok then die(tostring(err), 0) end
     return { ok = true, ui_id = ui }
 end)
 
@@ -734,12 +760,12 @@ handler("map_label", function(args)
     local ui = need(args, "ui_id")
     if (args.action or "add") == "remove" then
         local ok, err = safe(server.removeMapLabel, peer, ui)
-        if not ok then error(tostring(err), 0) end
+        if not ok then die(tostring(err), 0) end
         return { ok = true }
     end
     local ok, err = safe(server.addMapLabel, peer, ui, args.label_type or 0,
                           tostring(need(args, "name")), need(args, "x"), need(args, "z"))
-    if not ok then error(tostring(err), 0) end
+    if not ok then die(tostring(err), 0) end
     return { ok = true, ui_id = ui }
 end)
 
@@ -750,13 +776,13 @@ handler("popup", function(args)
     local ok, err = safe(server.setPopup, peer, ui, args.name or "", show,
         tostring(args.text or ""), args.x or 0, args.y or 0, args.z or 0,
         args.render_distance or 50, args.vehicle_parent_id, args.object_parent_id)
-    if not ok then error(tostring(err), 0) end
+    if not ok then die(tostring(err), 0) end
     return { ok = true, ui_id = ui }
 end)
 
 handler("set_weather", function(args)
     local ok, err = safe(server.setWeather, args.fog or 0, args.rain or 0, args.wind or 0)
-    if not ok then error(tostring(err), 0) end
+    if not ok then die(tostring(err), 0) end
     return { ok = true }
 end)
 
@@ -784,15 +810,15 @@ handler("spawn_disaster", function(args)
             args.is_lit ~= false, args.is_explosive and true or false,
             nil, args.explosion_magnitude)
     else
-        error("unknown disaster kind: " .. tostring(kind), 0)
+        die("unknown disaster kind: " .. tostring(kind), 0)
     end
-    if not ok then error(tostring(err), 0) end
+    if not ok then die(tostring(err), 0) end
     return { ok = true, kind = kind }
 end)
 
 handler("clear_oil", function(_)
     local ok, err = safe(server.clearOilSpill)
-    if not ok then error(tostring(err), 0) end
+    if not ok then die(tostring(err), 0) end
     return { ok = true }
 end)
 
@@ -817,10 +843,10 @@ handler("spawn_entity", function(args)
             args.parent_vehicle_id, args.explosion_magnitude)
         b = ok
     else
-        error("unknown entity kind (object|character|animal|creature|equipment|fire): "
+        die("unknown entity kind (object|character|animal|creature|equipment|fire): "
               .. tostring(kind), 0)
     end
-    if not ok then error(tostring(a), 0) end
+    if not ok then die(tostring(a), 0) end
     return { object_id = a, is_success = b }
 end)
 
@@ -828,14 +854,14 @@ handler("game_settings", function(args)
     local action = args.action or "get"
     if action == "get" then
         local ok, settings = safe(server.getGameSettings)
-        if not ok then error(tostring(settings), 0) end
+        if not ok then die(tostring(settings), 0) end
         if type(settings) ~= "table" then return {} end
         return settings
     end
     local name = need(args, "setting")
     local value = need(args, "value")
     local ok, err = safe(server.setGameSetting, name, value)
-    if not ok then error(tostring(err), 0) end
+    if not ok then die(tostring(err), 0) end
     return { ok = true, setting = name, value = value }
 end)
 
@@ -850,13 +876,13 @@ handler("currency", function(args)
         return out
     end
     local ok, err = safe(server.setCurrency, args.money or 0, args.research_points or 0)
-    if not ok then error(tostring(err), 0) end
+    if not ok then die(tostring(err), 0) end
     return { ok = true }
 end)
 
 handler("save_game", function(args)
     local ok, err = safe(server.save, args.name)
-    if not ok then error(tostring(err), 0) end
+    if not ok then die(tostring(err), 0) end
     return { ok = true, name = args.name }
 end)
 
@@ -869,7 +895,7 @@ handler("pathfind", function(args)
     else
         ok, pts = safe(server.pathfind, a, b, args.required_tags or "", args.avoided_tags or "")
     end
-    if not ok then error(tostring(pts), 0) end
+    if not ok then die(tostring(pts), 0) end
     local out = {}
     if type(pts) == "table" then
         for _, p in pairs(pts) do
