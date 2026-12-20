@@ -12,6 +12,7 @@
 --   * game addon HTTP rate limit: 1 request / 2 ticks (we poll ~6 Hz)
 --   * request URL cap: 4082 chars (MAX_URL keeps us under it)
 --   * Lua 5.1-safe dialect (no goto, no //, no integer division)
+--   * addon sandbox has no pcall -> all error handling goes through safe()
 -- =====================================================================
 
 local PORT         = 8765  -- MCP bridge HTTP port (must match the server)
@@ -22,6 +23,74 @@ local EVENT_RING   = 200   -- keep the last N events
 local MAX_URL      = 4000  -- stay under the game's 4082-char URL limit
 local PROTO        = 1
 local VEHICLE_CAP  = 100   -- max vehicles returned by list_vehicles
+
+-- ---------------------------------------------------------------------
+-- Error-handling shim. The Stormworks addon sandbox has NO pcall (verified
+-- in-game: "attempt to call a nil value (global 'pcall')"). safe(f, ...)
+-- keeps the pcall result shape:
+--   pcall available -> true, results... / false, err
+--   xpcall only     -> true, results... / false, err
+--   neither         -> true, f(...)  (errors propagate; the game surfaces
+--                        them as an in-game script error and that one
+--                        command result is lost -- the poll loop survives)
+-- ---------------------------------------------------------------------
+local _pcall = pcall
+local _xpcall = xpcall
+local _unpack = (table and table.unpack) or unpack
+local function safe(f, ...)
+    if _pcall then
+        return _pcall(f, ...)
+    end
+    if _xpcall and _unpack then
+        return _unpack({ _xpcall(f, function(e) return false, e end, ...) })
+    end
+    return true, f(...)
+end
+
+-- Set false once you trust the environment (dev aid: announces which
+-- standard-library functions the addon sandbox is missing).
+local PROBE_STDLIB = true
+
+local function probe_stdlib()
+    if not PROBE_STDLIB then return end
+    local missing = {}
+    local function add(name, v)
+        if v == nil then missing[#missing + 1] = name end
+    end
+    add("pcall", pcall)
+    add("xpcall", xpcall)
+    add("unpack", unpack)
+    add("table.unpack", table and table.unpack)
+    add("setmetatable", setmetatable)
+    add("getmetatable", getmetatable)
+    add("select", select)
+    add("error", error)
+    add("assert", assert)
+    add("tonumber", tonumber)
+    add("tostring", tostring)
+    add("type", type)
+    add("pairs", pairs)
+    add("ipairs", ipairs)
+    add("next", next)
+    add("rawget", rawget)
+    add("rawset", rawset)
+    add("print", print)
+    add("string.format", string and string.format)
+    add("string.gsub", string and string.gsub)
+    add("table.concat", table and table.concat)
+    add("table.remove", table and table.remove)
+    add("table.insert", table and table.insert)
+    add("math.abs", math and math.abs)
+    add("math.floor", math and math.floor)
+    add("math.huge", math and math.huge)
+    add("os.time", os and os.time)
+    if #missing > 0 then
+        safe(server.announce, "SW-MCP",
+             "stdlib probe, missing: " .. table.concat(missing, ", "))
+    else
+        safe(server.announce, "SW-MCP", "stdlib probe: all present")
+    end
+end
 
 -- ---------------------------------------------------------------------
 -- Minimal JSON codec (encode + decode). Adapted in spirit from
@@ -252,7 +321,7 @@ local g_notes = nil
 
 local function count_players()
     local n = 0
-    local ok = pcall(function()
+    local ok = safe(function()
         local players = server.getPlayers()
         if type(players) == "table" then
             for _ in pairs(players) do n = n + 1 end
@@ -316,7 +385,7 @@ local function need(args, k)
 end
 
 local function name_lookup(name)
-    local ok, ids = pcall(server.getVehiclesByName, name)
+    local ok, ids = safe(server.getVehiclesByName, name)
     if ok and type(ids) == "table" then
         for id in pairs(ids) do return id end
     end
@@ -357,31 +426,31 @@ end)
 handler("world_info", function(args)
     args = args or {}
     local out = {}
-    local ok, d, mth, y = pcall(server.getDate)
+    local ok, d, mth, y = safe(server.getDate)
     if ok then out.date = { day = d, month = mth, year = y } end
-    local ok2, t = pcall(server.getTime)
+    local ok2, t = safe(server.getTime)
     if ok2 and type(t) == "table" then
         out.time = { hour = t.hour, minute = t.minute, percent = t.percent,
                      daylight = t.daylight_factor }
     end
-    local ok3, days = pcall(server.getDateValue)
+    local ok3, days = safe(server.getDateValue)
     if ok3 then out.days_survived = days end
-    local ok4, money = pcall(server.getCurrency)
+    local ok4, money = safe(server.getCurrency)
     if ok4 then out.currency = money end
-    local ok5, rp = pcall(server.getResearchPoints)
+    local ok5, rp = safe(server.getResearchPoints)
     if ok5 then out.research_points = rp end
-    local ok6, settings = pcall(server.getGameSettings)
+    local ok6, settings = safe(server.getGameSettings)
     if ok6 and type(settings) == "table" then out.settings = settings end
     if args.x ~= nil then
         local m = make_matrix(args.x, args.y, args.z)
-        local okw, w = pcall(server.getWeather, m)
+        local okw, w = safe(server.getWeather, m)
         if okw and type(w) == "table" then
             out.weather = { fog = w.fog, rain = w.rain, snow = w.snow,
                             wind = w.wind, temp = w.temp }
         end
-        local okf, floor = pcall(server.getOceanFloor, m)
+        local okf, floor = safe(server.getOceanFloor, m)
         if okf then out.ocean_floor = floor end
-        local okt, tile = pcall(server.getTile, m)
+        local okt, tile = safe(server.getTile, m)
         if okt and type(tile) == "table" then out.tile = tile end
     end
     return out
@@ -395,14 +464,14 @@ handler("list_vehicles", function(args)
         if n >= limit then break end
         n = n + 1
         local entry = { id = id }
-        local okd, data = pcall(server.getVehicleData, id)
+        local okd, data = safe(server.getVehicleData, id)
         if okd and type(data) == "table" then
             entry.name = data.name
             entry.simulating = data.simulating
             entry.invulnerable = data.invulnerable
             entry.group_id = data.group_id
         end
-        local okp, pos = pcall(server.getVehiclePos, id, 0, 0, 0)
+        local okp, pos = safe(server.getVehiclePos, id, 0, 0, 0)
         if okp and type(pos) == "table" then
             entry.x, entry.y, entry.z = pos[13], pos[14], pos[15]
         end
@@ -414,52 +483,52 @@ end)
 handler("spawn_vehicle", function(args)
     local save_name = need(args, "save_name")
     local m = make_matrix(need(args, "x"), args.y, need(args, "z"), args.yaw, args.rot)
-    local ok, vid, succ, ids, gid = pcall(server.spawnVehicle, m, save_name)
+    local ok, vid, succ, ids, gid = safe(server.spawnVehicle, m, save_name)
     if not ok then error("spawnVehicle failed: " .. tostring(vid), 0) end
     return { vehicle_id = vid, is_success = succ, group_id = gid }
 end)
 
 handler("spawn_addon_vehicle", function(args)
     local addon_name = need(args, "addon_name")
-    local ok_idx, idx = pcall(server.getAddonIndex, addon_name)
+    local ok_idx, idx = safe(server.getAddonIndex, addon_name)
     if not ok_idx or idx == nil then
         error("addon not found: " .. tostring(addon_name), 0)
     end
     local m = make_matrix(need(args, "x"), args.y, need(args, "z"), args.yaw, args.rot)
-    local ok, vid, succ, ids, gid = pcall(server.spawnAddonVehicle, m, idx, need(args, "component_id"))
+    local ok, vid, succ, ids, gid = safe(server.spawnAddonVehicle, m, idx, need(args, "component_id"))
     if not ok then error("spawnAddonVehicle failed: " .. tostring(vid), 0) end
     return { vehicle_id = vid, is_success = succ, group_id = gid }
 end)
 
 handler("spawn_addon_location", function(args)
     local addon_name = need(args, "addon_name")
-    local ok_idx, idx = pcall(server.getAddonIndex, addon_name)
+    local ok_idx, idx = safe(server.getAddonIndex, addon_name)
     if not ok_idx or idx == nil then
         error("addon not found: " .. tostring(addon_name), 0)
     end
     local m = make_matrix(args.x, args.y, args.z, args.yaw, args.rot)
     local pok, a, b
     if args.location_name ~= nil then
-        local lok, loc_idx = pcall(server.getLocationIndex, idx, args.location_name)
+        local lok, loc_idx = safe(server.getLocationIndex, idx, args.location_name)
         if lok and loc_idx ~= nil then
-            pok, a, b = pcall(server.spawnAddonLocation, m, idx, loc_idx)
+            pok, a, b = safe(server.spawnAddonLocation, m, idx, loc_idx)
         else
-            pok, a, b = pcall(server.spawnNamedAddonLocation, addon_name, m)
+            pok, a, b = safe(server.spawnNamedAddonLocation, addon_name, m)
         end
     else
-        pok, a, b = pcall(server.spawnNamedAddonLocation, addon_name, m)
+        pok, a, b = safe(server.spawnNamedAddonLocation, addon_name, m)
     end
     if not pok then error(tostring(a), 0) end
     return { ok = true }
 end)
 
 handler("addons", function(args)
-    local okn, n = pcall(server.getAddonCount)
+    local okn, n = safe(server.getAddonCount)
     if not okn or type(n) ~= "number" then return {} end
     local out = {}
     local cap = (args and args.limit) or 200
     for i = 1, math.min(n, cap) do
-        local okd, data = pcall(server.getAddonData, i)
+        local okd, data = safe(server.getAddonData, i)
         local entry = { index = i }
         if okd and type(data) == "table" then
             if type(data.name) == "string" then entry.name = data.name end
@@ -473,7 +542,7 @@ end)
 handler("despawn_vehicle", function(args)
     local vid = resolve_vehicle(args)
     local instant = args.instant and true or false
-    local ok, succ = pcall(server.despawnVehicle, vid, instant)
+    local ok, succ = safe(server.despawnVehicle, vid, instant)
     if not ok then error(tostring(succ), 0) end
     return { vehicle_id = vid, is_success = succ }
 end)
@@ -481,15 +550,15 @@ end)
 handler("vehicle_info", function(args)
     local vid = resolve_vehicle(args)
     local out = { vehicle_id = vid }
-    local okd, data = pcall(server.getVehicleData, vid)
+    local okd, data = safe(server.getVehicleData, vid)
     if okd then out.data = data end
-    local okp, pos = pcall(server.getVehiclePos, vid, 0, 0, 0)
+    local okp, pos = safe(server.getVehiclePos, vid, 0, 0, 0)
     if okp then out.pos = pos_of(pos) end
-    local okl, is_local = pcall(server.getVehicleLocal, vid)
+    local okl, is_local = safe(server.getVehicleLocal, vid)
     if okl then out.is_local = is_local end
-    local oks, sim = pcall(server.getVehicleSimulating, vid)
+    local oks, sim = safe(server.getVehicleSimulating, vid)
     if oks then out.simulating = sim end
-    local okf, fire_count = pcall(server.getVehicleFireCount, vid)
+    local okf, fire_count = safe(server.getVehicleFireCount, vid)
     if okf then out.fire_count = fire_count end
     return out
 end)
@@ -498,11 +567,11 @@ handler("set_vehicle_pos", function(args)
     local vid = resolve_vehicle(args)
     local m = make_matrix(need(args, "x"), args.y, need(args, "z"), args.yaw, args.rot)
     if args.safe then
-        local ok, succ, res = pcall(server.setVehiclePosSafe, vid, m)
+        local ok, succ, res = safe(server.setVehiclePosSafe, vid, m)
         if not ok then error(tostring(succ), 0) end
         return { vehicle_id = vid, is_success = succ, result_pos = pos_of(res) }
     end
-    local ok, err = pcall(server.setVehiclePos, vid, m)
+    local ok, err = safe(server.setVehiclePos, vid, m)
     if not ok then error(tostring(err), 0) end
     return { vehicle_id = vid }
 end)
@@ -510,7 +579,7 @@ end)
 handler("press_button", function(args)
     local vid = resolve_vehicle(args)
     local name = need(args, "button_name")
-    local ok, succ = pcall(server.pressVehicleButton, vid, name)
+    local ok, succ = safe(server.pressVehicleButton, vid, name)
     if not ok then error(tostring(succ), 0) end
     return { is_success = succ }
 end)
@@ -519,7 +588,7 @@ handler("set_seat", function(args)
     local vid = resolve_vehicle(args)
     local seat = need(args, "seat_name")
     local b = args.buttons or {}
-    local ok, err = pcall(server.setVehicleSeat, vid, seat,
+    local ok, err = safe(server.setVehicleSeat, vid, seat,
         args.ws or 0, args.da or 0, args.ud or 0, args.rl or 0,
         b[1] and true or false, b[2] and true or false, b[3] and true or false,
         b[4] and true or false, b[5] and true or false, b[6] and true or false,
@@ -543,13 +612,13 @@ handler("fill", function(args)
     local amount = need(args, "amount")
     local ok, succ
     if kind == "tank" then
-        ok, succ = pcall(server.setVehicleTank, vid, name, amount, args.fluid_type or 0)
+        ok, succ = safe(server.setVehicleTank, vid, name, amount, args.fluid_type or 0)
     elseif kind == "battery" then
-        ok, succ = pcall(server.setVehicleBattery, vid, name, amount)
+        ok, succ = safe(server.setVehicleBattery, vid, name, amount)
     elseif kind == "weapon" then
-        ok, succ = pcall(server.setVehicleWeapon, vid, name, amount)
+        ok, succ = safe(server.setVehicleWeapon, vid, name, amount)
     elseif kind == "hopper" then
-        ok, succ = pcall(server.setVehicleHopper, vid, name, amount, args.resource_type or 0)
+        ok, succ = safe(server.setVehicleHopper, vid, name, amount, args.resource_type or 0)
     else
         error("unknown fill kind (tank|battery|weapon|hopper): " .. tostring(kind), 0)
     end
@@ -561,20 +630,20 @@ handler("vehicle_flags", function(args)
     local vid = resolve_vehicle(args)
     local out = { vehicle_id = vid }
     if args.invulnerable ~= nil then
-        local ok, succ = pcall(server.setVehicleInvulnerable, vid, args.invulnerable)
+        local ok, succ = safe(server.setVehicleInvulnerable, vid, args.invulnerable)
         out.invulnerable_set = (ok and succ) or nil
         if not ok then out.invulnerable_error = tostring(succ) end
     end
     if args.editable ~= nil then
-        local ok, succ = pcall(server.setVehicleEditable, vid, args.editable)
+        local ok, succ = safe(server.setVehicleEditable, vid, args.editable)
         out.editable_set = (ok and succ) or nil
     end
     if args.transponder ~= nil then
-        local ok, succ = pcall(server.setVehicleTransponder, vid, args.transponder)
+        local ok, succ = safe(server.setVehicleTransponder, vid, args.transponder)
         out.transponder_set = (ok and succ) or nil
     end
     if args.tooltip ~= nil then
-        local ok, succ = pcall(server.setVehicleTooltip, vid, tostring(args.tooltip))
+        local ok, succ = safe(server.setVehicleTooltip, vid, tostring(args.tooltip))
         out.tooltip_set = (ok and succ) or nil
     end
     return out
@@ -582,14 +651,14 @@ end)
 
 handler("despawn_object", function(args)
     local oid = need(args, "object_id")
-    local ok, succ = pcall(server.despawnObject, oid, args.instant and true or false)
+    local ok, succ = safe(server.despawnObject, oid, args.instant and true or false)
     if not ok then error(tostring(succ), 0) end
     return { is_success = succ }
 end)
 
 handler("players", function(_)
     local out = {}
-    local ok, players = pcall(server.getPlayers)
+    local ok, players = safe(server.getPlayers)
     if not ok then error(tostring(players), 0) end
     if type(players) ~= "table" then return out end
     for id, p in pairs(players) do
@@ -599,7 +668,7 @@ handler("players", function(_)
             e.admin = p.admin
             e.auth = p.auth
         end
-        local okp, pos = pcall(server.getPlayerPos, id)
+        local okp, pos = safe(server.getPlayerPos, id)
         if okp and type(pos) == "table" then
             e.x, e.y, e.z = pos[13], pos[14], pos[15]
         end
@@ -611,7 +680,7 @@ end)
 handler("teleport_player", function(args)
     local peer = need(args, "peer_id")
     local m = make_matrix(need(args, "x"), args.y, need(args, "z"), args.yaw, args.rot)
-    local ok, err = pcall(server.setPlayerPos, peer, m)
+    local ok, err = safe(server.setPlayerPos, peer, m)
     if not ok then error(tostring(err), 0) end
     return { peer_id = peer }
 end)
@@ -620,20 +689,20 @@ handler("announce", function(args)
     local msg = need(args, "message")
     local name = args.name or "SW-MCP"
     local peer = args.peer_id
-    local ok, err = pcall(server.announce, name, tostring(msg), peer)
+    local ok, err = safe(server.announce, name, tostring(msg), peer)
     if not ok then error(tostring(err), 0) end
     return { ok = true }
 end)
 
 handler("chat", function(args)
-    local ok, err = pcall(server.command, tostring(need(args, "message")))
+    local ok, err = safe(server.command, tostring(need(args, "message")))
     if not ok then error(tostring(err), 0) end
     return { ok = true }
 end)
 
 handler("notify", function(args)
     local peer = need(args, "peer_id")
-    local ok, err = pcall(server.notify, peer, tostring(args.title or ""),
+    local ok, err = safe(server.notify, peer, tostring(args.title or ""),
                           tostring(args.message or ""), args.type or 0)
     if not ok then error(tostring(err), 0) end
     return { ok = true }
@@ -644,11 +713,11 @@ handler("map_marker", function(args)
     local ui = need(args, "ui_id")
     local action = args.action or "add"
     if action == "remove" then
-        local ok, err = pcall(server.removeMapObject, peer, ui)
+        local ok, err = safe(server.removeMapObject, peer, ui)
         if not ok then error(tostring(err), 0) end
         return { ok = true }
     end
-    local ok, err = pcall(server.addMapObject, peer, ui,
+    local ok, err = safe(server.addMapObject, peer, ui,
         args.position_type or 0, args.marker_type or 0,
         need(args, "x"), need(args, "z"),
         args.parent_local_x or 0, args.parent_local_z or 0,
@@ -663,11 +732,11 @@ handler("map_label", function(args)
     local peer = args.peer_id or -1
     local ui = need(args, "ui_id")
     if (args.action or "add") == "remove" then
-        local ok, err = pcall(server.removeMapLabel, peer, ui)
+        local ok, err = safe(server.removeMapLabel, peer, ui)
         if not ok then error(tostring(err), 0) end
         return { ok = true }
     end
-    local ok, err = pcall(server.addMapLabel, peer, ui, args.label_type or 0,
+    local ok, err = safe(server.addMapLabel, peer, ui, args.label_type or 0,
                           tostring(need(args, "name")), need(args, "x"), need(args, "z"))
     if not ok then error(tostring(err), 0) end
     return { ok = true, ui_id = ui }
@@ -677,7 +746,7 @@ handler("popup", function(args)
     local peer = args.peer_id or -1
     local ui = need(args, "ui_id")
     local show = args.show ~= false
-    local ok, err = pcall(server.setPopup, peer, ui, args.name or "", show,
+    local ok, err = safe(server.setPopup, peer, ui, args.name or "", show,
         tostring(args.text or ""), args.x or 0, args.y or 0, args.z or 0,
         args.render_distance or 50, args.vehicle_parent_id, args.object_parent_id)
     if not ok then error(tostring(err), 0) end
@@ -685,7 +754,7 @@ handler("popup", function(args)
 end)
 
 handler("set_weather", function(args)
-    local ok, err = pcall(server.setWeather, args.fog or 0, args.rain or 0, args.wind or 0)
+    local ok, err = safe(server.setWeather, args.fog or 0, args.rain or 0, args.wind or 0)
     if not ok then error(tostring(err), 0) end
     return { ok = true }
 end)
@@ -696,21 +765,21 @@ handler("spawn_disaster", function(args)
     local mag = args.magnitude or 1
     local ok, err
     if kind == "tsunami" then
-        ok, err = pcall(server.spawnTsunami, m, mag)
+        ok, err = safe(server.spawnTsunami, m, mag)
     elseif kind == "tornado" then
-        ok, err = pcall(server.spawnTornado, m)
+        ok, err = safe(server.spawnTornado, m)
     elseif kind == "meteor" then
-        ok, err = pcall(server.spawnMeteor, m, mag, args.spawn_tsunami and true or false)
+        ok, err = safe(server.spawnMeteor, m, mag, args.spawn_tsunami and true or false)
     elseif kind == "meteor_shower" then
-        ok, err = pcall(server.spawnMeteorShower, m, mag, args.spawn_tsunami and true or false)
+        ok, err = safe(server.spawnMeteorShower, m, mag, args.spawn_tsunami and true or false)
     elseif kind == "volcano" then
-        ok, err = pcall(server.spawnVolcano, m)
+        ok, err = safe(server.spawnVolcano, m)
     elseif kind == "whirlpool" then
-        ok, err = pcall(server.spawnWhirlpool, m, mag)
+        ok, err = safe(server.spawnWhirlpool, m, mag)
     elseif kind == "explosion" then
-        ok, err = pcall(server.spawnExplosion, m, mag)
+        ok, err = safe(server.spawnExplosion, m, mag)
     elseif kind == "fire" then
-        ok, err = pcall(server.spawnFire, m, args.size or 1, mag,
+        ok, err = safe(server.spawnFire, m, args.size or 1, mag,
             args.is_lit ~= false, args.is_explosive and true or false,
             nil, args.explosion_magnitude)
     else
@@ -721,7 +790,7 @@ handler("spawn_disaster", function(args)
 end)
 
 handler("clear_oil", function(_)
-    local ok, err = pcall(server.clearOilSpill)
+    local ok, err = safe(server.clearOilSpill)
     if not ok then error(tostring(err), 0) end
     return { ok = true }
 end)
@@ -731,18 +800,18 @@ handler("spawn_entity", function(args)
     local m = make_matrix(need(args, "x"), args.y, need(args, "z"), args.yaw, args.rot)
     local ok, a, b
     if kind == "object" then
-        ok, a, b = pcall(server.spawnObject, m, need(args, "type") or 0)
+        ok, a, b = safe(server.spawnObject, m, need(args, "type") or 0)
     elseif kind == "character" then
-        ok, a, b = pcall(server.spawnCharacter, m, need(args, "outfit") or 1)
+        ok, a, b = safe(server.spawnCharacter, m, need(args, "outfit") or 1)
     elseif kind == "animal" then
-        ok, a, b = pcall(server.spawnAnimal, m, need(args, "type") or 0, args.size_multiplier or 1)
+        ok, a, b = safe(server.spawnAnimal, m, need(args, "type") or 0, args.size_multiplier or 1)
     elseif kind == "creature" then
-        ok, a, b = pcall(server.spawnCreature, m, need(args, "type") or 0, args.size_multiplier or 1)
+        ok, a, b = safe(server.spawnCreature, m, need(args, "type") or 0, args.size_multiplier or 1)
     elseif kind == "equipment" then
-        ok, a, b = pcall(server.spawnEquipment, m, need(args, "type") or 0,
+        ok, a, b = safe(server.spawnEquipment, m, need(args, "type") or 0,
             args.int_data or 0, args.float_data or 0)
     elseif kind == "fire" then
-        ok, a, b = pcall(server.spawnFire, m, args.size or 1, args.magnitude or 1,
+        ok, a, b = safe(server.spawnFire, m, args.size or 1, args.magnitude or 1,
             args.is_lit ~= false, args.is_explosive and true or false,
             args.parent_vehicle_id, args.explosion_magnitude)
         b = ok
@@ -757,14 +826,14 @@ end)
 handler("game_settings", function(args)
     local action = args.action or "get"
     if action == "get" then
-        local ok, settings = pcall(server.getGameSettings)
+        local ok, settings = safe(server.getGameSettings)
         if not ok then error(tostring(settings), 0) end
         if type(settings) ~= "table" then return {} end
         return settings
     end
     local name = need(args, "setting")
     local value = need(args, "value")
-    local ok, err = pcall(server.setGameSetting, name, value)
+    local ok, err = safe(server.setGameSetting, name, value)
     if not ok then error(tostring(err), 0) end
     return { ok = true, setting = name, value = value }
 end)
@@ -773,19 +842,19 @@ handler("currency", function(args)
     local action = args.action or "get"
     if action == "get" then
         local out = {}
-        local okm, money = pcall(server.getCurrency)
+        local okm, money = safe(server.getCurrency)
         if okm then out.money = money end
-        local okr, rp = pcall(server.getResearchPoints)
+        local okr, rp = safe(server.getResearchPoints)
         if okr then out.research_points = rp end
         return out
     end
-    local ok, err = pcall(server.setCurrency, args.money or 0, args.research_points or 0)
+    local ok, err = safe(server.setCurrency, args.money or 0, args.research_points or 0)
     if not ok then error(tostring(err), 0) end
     return { ok = true }
 end)
 
 handler("save_game", function(args)
-    local ok, err = pcall(server.save, args.name)
+    local ok, err = safe(server.save, args.name)
     if not ok then error(tostring(err), 0) end
     return { ok = true, name = args.name }
 end)
@@ -795,9 +864,9 @@ handler("pathfind", function(args)
     local b = make_matrix(need(args, "x2"), args.y2, need(args, "z2"))
     local ok, pts
     if args.ocean then
-        ok, pts = pcall(server.pathfindOcean, a, b)
+        ok, pts = safe(server.pathfindOcean, a, b)
     else
-        ok, pts = pcall(server.pathfind, a, b, args.required_tags or "", args.avoided_tags or "")
+        ok, pts = safe(server.pathfind, a, b, args.required_tags or "", args.avoided_tags or "")
     end
     if not ok then error(tostring(pts), 0) end
     local out = {}
@@ -839,9 +908,7 @@ end)
 
 function onCreate(is_world_create)
     ensure_notes()
-    if is_world_create then
-        pcall(server.announce, "SW-MCP", "MCP bridge online (protocol " .. PROTO .. ")")
-    end
+    probe_stdlib()
 end
 
 function onTick(t)
@@ -868,7 +935,7 @@ function onTick(t)
 
     -- compact state blob
     local ms = 0
-    local okms, v = pcall(server.getTimeMillisec)
+    local okms, v = safe(server.getTimeMillisec)
     if okms and type(v) == "number" then ms = v end
     local state = string.format('{"v":%d,"ms":%s,"players":%d,"vehicles":%d}',
         PROTO, num2str(ms), count_players(), count_vehicles())
@@ -879,17 +946,19 @@ function onTick(t)
 
     g_inflight = true
     g_inflight_tick = t
-    local ok, err = pcall(server.httpGet, PORT, url)
+    local ok, err = safe(server.httpGet, PORT, url)
     if not ok then
         g_inflight = false  -- request never went out; retry next poll
         debug.log("sw_bridge httpGet failed: " .. tostring(err))
     end
 end
 
+local g_announced = false
+
 function httpReply(port, request, reply)
     g_inflight = false
     if type(reply) ~= "string" or reply == "" then return end
-    local ok, data = pcall(json.decode, reply)
+    local ok, data = safe(json.decode, reply)
     if not ok or type(data) ~= "table" then return end
     local cmds = data.cmds
     if type(cmds) ~= "table" then return end
@@ -903,7 +972,7 @@ function httpReply(port, request, reply)
                   .. ',"ok":false,"error":' .. json.encode("unknown command: " .. tostring(fname))
                   .. '}'
         else
-            local pok, out = pcall(h, cmd.args)
+            local pok, out = safe(h, cmd.args)
             if pok then
                 res = '{"id":' .. num2str(cid or 0)
                       .. ',"ok":true,"result":' .. json.encode(out) .. '}'
@@ -913,6 +982,12 @@ function httpReply(port, request, reply)
             end
         end
         g_results[#g_results + 1] = res
+    end
+
+    if not g_announced then
+        g_announced = true
+        safe(server.announce, "SW-MCP",
+             "MCP bridge online (protocol " .. PROTO .. ") - HTTP round trip OK")
     end
 end
 

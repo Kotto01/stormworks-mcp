@@ -362,13 +362,20 @@ do
     check(#fake_requests == 2, "T11 stale request recovered, new poll issued")
 end
 
--- T12: onCreate announcement ----------------------------------------------------
+-- T12: onCreate stdlib probe + first-reply online announcement ----------------
 do
     local cb = load_bridge()
     cb.onCreate(true)
     check(#fake_announcements == 1
-          and fake_announcements[1].message:find("MCP bridge online", 1, true) ~= nil,
-          "T12 world create announces bridge online")
+          and fake_announcements[1].message:find("stdlib probe", 1, true) ~= nil,
+          "T12 onCreate runs the stdlib probe announcement")
+    cb.onTick(1)
+    deliver(cb, '{"cmds":[]}')
+    local last = fake_announcements[#fake_announcements]
+    check(last ~= nil
+          and last.message:find("MCP bridge online", 1, true) ~= nil
+          and last.message:find("round trip OK", 1, true) ~= nil,
+          "T12 first HTTP reply announces bridge online")
 end
 
 -- T13: announce/chat/notify reach the game --------------------------------------
@@ -378,11 +385,34 @@ do
     deliver(cb, '{"cmds":[{"id":19,"fn":"announce","args":{"message":"hi","peer_id":-1}},'
         .. '{"id":20,"fn":"chat","args":{"message":"/tp 1 2 3"}},'
         .. '{"id":21,"fn":"notify","args":{"peer_id":-1,"title":"T","message":"M"}}]}')
-    check(#fake_announcements == 1 and fake_announcements[1].message == "hi",
+    -- [1] is the handler's announce; [2] is the first-reply online announcement
+    check(#fake_announcements == 2 and fake_announcements[1].message == "hi",
           "T13 announce delivered to game")
     check(#fake_commands == 1 and fake_commands[1] == "/tp 1 2 3",
           "T13 chat command delivered to game")
     check(#fake_notifications == 1, "T13 notify delivered to game")
+end
+
+-- T14: addon sandbox without pcall/xpcall (safe() direct-call fallback) --------
+do
+    local real_pcall, real_xpcall = pcall, xpcall
+    pcall, xpcall = nil, nil
+    local cb = load_bridge()
+    check(cb ~= nil, "T14 bridge loads without pcall/xpcall")
+    cb.onTick(1)
+    deliver(cb, '{"cmds":[{"id":1,"fn":"ping","args":{}}]}')
+    cb.onTick(11)
+    local r = query_params(fake_requests[2].url).r
+    check(r:find('"pong":true', 1, true) ~= nil,
+          "T14 ping works via safe() direct-call fallback")
+    check(r:find('"id":1', 1, true) ~= nil,
+          "T14 correlation preserved without pcall")
+    deliver(cb, '{"cmds":[{"id":2,"fn":"nope","args":{}}]}')
+    cb.onTick(21)
+    local r2 = query_params(fake_requests[3].url).r
+    check(r2:find("unknown command", 1, true) ~= nil,
+          "T14 unknown-command error path intact")
+    pcall, xpcall = real_pcall, real_xpcall
 end
 
 -- ---------------------------------------------------------------- summary

@@ -26,7 +26,9 @@ reload (no re-install).
 
 1. Launch Stormworks and load the save you installed into.
 2. The bridge attaches when the addon loads. You should see
-   `SW-MCP: MCP bridge online (protocol 1)` in chat on a world create.
+   `SW-MCP: stdlib probe, ...` on load and then
+   `SW-MCP: MCP bridge online (protocol 1) - HTTP round trip OK` once the
+   first poll reply arrives.
 3. Start your MCP client with the `stormworks-mcp` server configured and call
    `sw_status` — it should report `bridge_online: true` with player/vehicle
    counts.
