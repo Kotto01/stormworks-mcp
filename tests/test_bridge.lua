@@ -221,16 +221,16 @@ do
     check(params.s:find('"vehicles":0', 1, true) ~= nil, "T1 state carries vehicle count")
 end
 
--- T2: poll cadence + in-flight guard ---------------------------------------
+-- T2: poll cadence + in-flight guard (onTick receives tick DELTAS) -----------
 do
     local cb = load_bridge()
     cb.onTick(1)
-    cb.onTick(5)  -- still in flight (no reply) -> must not re-poll
+    cb.onTick(5)  -- delta 5; still in flight (no reply) -> must not re-poll
     check(#fake_requests == 1, "T2 no re-poll while a request is in flight")
     deliver(cb, '{"cmds":[]}')
-    cb.onTick(6)  -- reply done, but interval not elapsed
+    cb.onTick(3)  -- total elapsed 9 ticks: interval (10) not yet reached
     check(#fake_requests == 1, "T2 no poll before POLL_TICKS elapsed")
-    cb.onTick(11) -- 10 ticks since last poll -> poll again
+    cb.onTick(11) -- total elapsed 20: poll again
     check(#fake_requests == 2, "T2 polls again after interval")
     check(query_params(fake_requests[2].url).n == "2", "T2 sequence increments")
 end
@@ -413,6 +413,15 @@ do
     check(r2:find("unknown command", 1, true) ~= nil,
           "T14 unknown-command error path intact")
     pcall, xpcall = real_pcall, real_xpcall
+end
+
+-- T15: a large sleep delta does not wedge the loop ----------------------------
+do
+    local cb = load_bridge()
+    cb.onTick(1)          -- poll #1
+    deliver(cb, '{"cmds":[]}')
+    cb.onTick(400)        -- game slept ~400 ticks; accumulated delta resumes polling
+    check(#fake_requests == 2, "T15 resumes polling after a sleep delta")
 end
 
 -- ---------------------------------------------------------------- summary

@@ -317,6 +317,7 @@ local g_seq = 0
 local g_inflight = false
 local g_inflight_tick = 0
 local g_last_poll = nil
+local g_tick = 0           -- self-managed monotonic tick counter (see onTick)
 local g_notes = nil
 
 local function count_players()
@@ -911,14 +912,21 @@ function onCreate(is_world_create)
     probe_stdlib()
 end
 
-function onTick(t)
+function onTick(game_ticks)
+    -- The game passes the tick DELTA since the last onTick call (normally 1,
+    -- ~400 while sleeping) — NOT an absolute tick count. Accumulate our own
+    -- monotonic counter for cadence and stale-request bookkeeping.
+    local dt = tonumber(game_ticks)
+    if dt == nil or dt < 1 then dt = 1 end
+    g_tick = g_tick + dt
+
     -- recover from a request that never got a reply
-    if g_inflight and (t - g_inflight_tick) > STALE_TICKS then
+    if g_inflight and (g_tick - g_inflight_tick) > STALE_TICKS then
         g_inflight = false
     end
     if g_inflight then return end
-    if g_last_poll ~= nil and (t - g_last_poll) < POLL_TICKS then return end
-    g_last_poll = t
+    if g_last_poll ~= nil and (g_tick - g_last_poll) < POLL_TICKS then return end
+    g_last_poll = g_tick
     g_seq = g_seq + 1
 
     -- attach up to RESULT_BATCH finished-command results
@@ -945,7 +953,7 @@ function onTick(t)
     end
 
     g_inflight = true
-    g_inflight_tick = t
+    g_inflight_tick = g_tick
     local ok, err = safe(server.httpGet, PORT, url)
     if not ok then
         g_inflight = false  -- request never went out; retry next poll
