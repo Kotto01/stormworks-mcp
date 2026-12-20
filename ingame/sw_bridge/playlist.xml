@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<playlist folder_path="data/missions/sw_bridge" file_store="4" name="SW MCP Bridge">
+	<locations location_id_counter="1" component_id_counter="0">
+		<locations>
+			<l id="1" name="OCEAN" is_env_mod="true" env_mod_spawn_num="1">
+				<components/>
+			</l>
+		</locations>
+	</locations>
+</playlist>

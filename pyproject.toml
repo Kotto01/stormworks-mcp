@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "stormworks-mcp"
+version = "0.1.0"
+description = "MCP server for Stormworks: Build and Rescue via in-game environment-mod Lua"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = [
+    "mcp>=2.0",
+]
+
+[project.scripts]
+stormworks-mcp = "stormworks_mcp.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
